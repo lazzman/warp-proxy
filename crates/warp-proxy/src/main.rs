@@ -319,9 +319,10 @@ async fn main() -> anyhow::Result<()> {
         args.mixed
     );
 
-    tokio::spawn(control::serve(control_listener, pool.clone(), token));
-    tokio::spawn(socks::serve_pool(socks_listener, pool.clone()));
-    tokio::spawn(initialize_accounts(
+    let pool_for_shutdown = pool.clone();
+    let control_task = tokio::spawn(control::serve(control_listener, pool.clone(), token));
+    let socks_task = tokio::spawn(socks::serve_pool(socks_listener, pool.clone()));
+    let init_task = tokio::spawn(initialize_accounts(
         pool,
         args.accounts,
         args.state_dir,
@@ -332,6 +333,10 @@ async fn main() -> anyhow::Result<()> {
     ));
     shutdown_signal().await;
     eprintln!("[warp-proxy] 正在退出");
+    init_task.abort();
+    control_task.abort();
+    socks_task.abort();
+    pool_for_shutdown.shutdown();
     Ok(())
 }
 

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 
@@ -21,11 +22,14 @@ use crate::netstack::{self, NetHandle, ResolvePreference};
 use crate::register::{RegisterOptions, RegistrationClient};
 use crate::schedule::{PickFail, Policy, Scheduler};
 use crate::trace::TraceInfo;
-use crate::tunnel::{Transport, Tunnel};
+use crate::tunnel::{wait_true, Transport, Tunnel};
 use crate::upstream::{UpstreamProxy, UpstreamSet};
 use crate::{DeviceKeypair, WarpConfig};
 
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const BASE_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// 隧道必须稳定存活满该时长后才重置退避上限，避免秒断秒连形成重连风暴。
+const STABLE_TUNNEL: Duration = Duration::from_secs(60);
 const CONNECT_CONCURRENCY: usize = 4;
 /// 单次隧道建连总超时，防止单节点卡死永久占住全局重启/重连并发信号量。
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +37,87 @@ const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_FAIL_RECONNECT_THRESHOLD: usize = 3;
 // 精确去重身份需要内存；限制单实例的用户阈值以防长期运行时无限累积。
 const MAX_RESTART_USERS: usize = 1_000_000;
+
+/// 下一轮指数退避上限，封顶为 [`MAX_BACKOFF`]。
+pub(crate) fn next_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_BACKOFF)
+}
+
+/// 在 `[cap / 2, cap]` 区间内生成带随机抖动的退避时间，最低 1 秒。
+pub(crate) fn jittered_backoff(cap: Duration) -> Duration {
+    let max_ms = (cap.as_millis() as u64).max(1000);
+    let min_ms = (max_ms / 2).max(1000);
+    let ms = if min_ms >= max_ms {
+        max_ms
+    } else {
+        rand::thread_rng().gen_range(min_ms..=max_ms)
+    };
+    Duration::from_millis(ms)
+}
+
+/// 为自动轮换生成 `[base * 85%, base * 115%]` 且不低于 `MIN_ROTATE_SECS` 的随机延迟，
+/// 避免多实例同时触发注册请求。
+pub(crate) fn jittered_rotate_delay(base_secs: u64) -> Duration {
+    let base_ms = base_secs.saturating_mul(1000);
+    let min_ms = (base_ms.saturating_mul(85) / 100).max(MIN_ROTATE_SECS * 1000);
+    let max_ms = (base_ms.saturating_mul(115) / 100).max(min_ms);
+    let ms = if min_ms >= max_ms {
+        min_ms
+    } else {
+        rand::thread_rng().gen_range(min_ms..=max_ms)
+    };
+    Duration::from_millis(ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebuildCause {
+    TunnelDead,
+    ConfigChanged,
+    ManualReconnect,
+}
+
+/// 根据隧道退出原因与已存活时间，决定下一轮退避上限及重连前是否需要先等待退避。
+pub(crate) fn compute_reconnect_backoff(
+    current: Duration,
+    cause: RebuildCause,
+    last_connected: Option<Instant>,
+    now: Instant,
+) -> (Duration, bool) {
+    let stable = last_connected
+        .map(|at| now.saturating_duration_since(at) >= STABLE_TUNNEL)
+        .unwrap_or(false);
+    match cause {
+        RebuildCause::ConfigChanged => (BASE_BACKOFF, false),
+        RebuildCause::TunnelDead => {
+            if stable {
+                (BASE_BACKOFF, false)
+            } else {
+                (current, true)
+            }
+        }
+        RebuildCause::ManualReconnect => {
+            if stable {
+                (BASE_BACKOFF, false)
+            } else if current > BASE_BACKOFF {
+                (current, true)
+            } else {
+                (BASE_BACKOFF, false)
+            }
+        }
+    }
+}
+
+async fn wait_gen_change(rx: &mut watch::Receiver<u64>, seen: u64) -> u64 {
+    loop {
+        let cur = *rx.borrow_and_update();
+        if cur != seen {
+            return cur;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 #[cfg(test)]
 mod deferred_start_tests {
@@ -315,7 +400,10 @@ impl DrainSignal {
 /// 一个账号：配置、隧道、以及当前是否接新连接。
 pub struct Worker {
     id: usize,
-    rebuild: Notify,
+    /// 配置或传输方式发生实质变更（换出口、切换 HTTP/2）时递增，可立刻唤醒退避等待。
+    config_gen_tx: watch::Sender<u64>,
+    /// 手动 reconnect 递增，可拆掉已建隧道但不能绕过失败退避。
+    reconnect_gen_tx: watch::Sender<u64>,
     restart_tx: mpsc::UnboundedSender<RestartJob>,
     draining: AtomicBool,
     restart_pending: AtomicBool,
@@ -375,6 +463,8 @@ struct WorkerInner {
     assigned_v4: Ipv4Addr,
     egress_v4: Option<TraceInfo>,
     egress_v6: Option<TraceInfo>,
+    quic_v4: Option<quinn::Endpoint>,
+    quic_v6: Option<quinn::Endpoint>,
 }
 
 impl Worker {
@@ -386,7 +476,8 @@ impl Worker {
         let (restart_tx, restart_rx) = mpsc::unbounded_channel();
         let worker = Arc::new(Worker {
             id,
-            rebuild: Notify::new(),
+            config_gen_tx: watch::channel(0).0,
+            reconnect_gen_tx: watch::channel(0).0,
             restart_tx,
             draining: AtomicBool::new(false),
             restart_pending: AtomicBool::new(false),
@@ -421,9 +512,60 @@ impl Worker {
                 assigned_v4: Ipv4Addr::UNSPECIFIED,
                 egress_v4: None,
                 egress_v6: None,
+                quic_v4: None,
+                quic_v6: None,
             }),
         });
         (worker, restart_rx)
+    }
+
+    fn config_gen_signal(&self) -> watch::Receiver<u64> {
+        self.config_gen_tx.subscribe()
+    }
+
+    fn reconnect_gen_signal(&self) -> watch::Receiver<u64> {
+        self.reconnect_gen_tx.subscribe()
+    }
+
+    fn bump_config_gen(&self) {
+        self.config_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    fn bump_reconnect_gen(&self) {
+        self.reconnect_gen_tx
+            .send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// 按地址族复用本地 QUIC Endpoint，避免每次重连创建新的 UDP 套接字。
+    fn get_or_create_quic_endpoint(&self, ipv6: bool) -> crate::Result<quinn::Endpoint> {
+        let mut inner = self.inner.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(crate::Error::Tunnel("账号已移除".into()));
+        }
+        let slot = if ipv6 {
+            &mut inner.quic_v6
+        } else {
+            &mut inner.quic_v4
+        };
+        if let Some(ep) = slot {
+            return Ok(ep.clone());
+        }
+        let ep = crate::tunnel::create_quic_endpoint(ipv6)?;
+        *slot = Some(ep.clone());
+        Ok(ep)
+    }
+
+    fn close_endpoints(&self) {
+        let (ep_v4, ep_v6) = {
+            let mut inner = self.inner.lock().unwrap();
+            (inner.quic_v4.take(), inner.quic_v6.take())
+        };
+        if let Some(ep) = ep_v4 {
+            ep.close(0u32.into(), b"worker removed");
+        }
+        if let Some(ep) = ep_v6 {
+            ep.close(0u32.into(), b"worker removed");
+        }
     }
 
     pub fn net(&self) -> Option<NetHandle> {
@@ -435,25 +577,38 @@ impl Worker {
     }
 
     fn retire(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        self.retire_inner(&mut inner);
+        let (old_net, old_tunnel) = {
+            let mut inner = self.inner.lock().unwrap();
+            self.retire_inner(&mut inner)
+        };
+        if let Some(net) = old_net {
+            net.shutdown();
+        }
+        drop(old_tunnel);
     }
 
     fn retire_if_not_pending(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        if !self.restart_pending.load(Ordering::Acquire) {
-            self.retire_inner(&mut inner);
+        let (old_net, old_tunnel) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !self.restart_pending.load(Ordering::Acquire) {
+                self.retire_inner(&mut inner)
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(net) = old_net {
+            net.shutdown();
         }
+        drop(old_tunnel);
     }
 
-    fn retire_inner(&self, inner: &mut WorkerInner) {
+    fn retire_inner(&self, inner: &mut WorkerInner) -> (Option<NetHandle>, Option<Tunnel>) {
         self.warp_ready.store(false, Ordering::Relaxed);
         self.health_failures.store(0, Ordering::Relaxed);
-        inner.net = None;
         inner.dead = None;
-        inner.tunnel = None;
         inner.egress_v4 = None;
         inner.egress_v6 = None;
+        (inner.net.take(), inner.tunnel.take())
     }
 
     fn set_egress(&self, v4: TraceInfo, v6: TraceInfo) {
@@ -723,6 +878,8 @@ pub struct Pool {
     http2: AtomicBool,
     next_id: AtomicUsize,
     rotate_secs: AtomicU64,
+    rotate_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     device_name: String,
     upstream: UpstreamSet,
     resolve: ResolvePreference,
@@ -778,21 +935,26 @@ impl Pool {
             let upstream = pool.upstream.for_index(id.saturating_sub(1));
             let (worker, jobs) = Worker::new(id, cfg, upstream);
             pool.workers.lock().unwrap().push(worker.clone());
-            if let Err(err) = pool.build_tunnel(&worker).await {
-                let text = format!("[pool] 账号 {id} 初次连接失败: {err}");
-                eprintln!("{text}");
-                pool.console.log("account", text);
-            } else {
-                let (v4, v6) = {
-                    let inner = worker.inner.lock().unwrap();
-                    (inner.assigned_v4.to_string(), inner.config.ipv6.clone())
-                };
-                pool.console.log(
-                    "account",
-                    format!("[pool] 账号 {id} 隧道已连接，IPv4 {v4}，IPv6 {v6}"),
-                );
-            }
-            Pool::spawn_supervisor(pool.clone(), worker, jobs);
+            let initially_connected = match pool.build_tunnel(&worker).await {
+                Err(err) => {
+                    let text = format!("[pool] 账号 {id} 初次连接失败: {err}");
+                    eprintln!("{text}");
+                    pool.console.log("account", text);
+                    false
+                }
+                Ok(()) => {
+                    let (v4, v6) = {
+                        let inner = worker.inner.lock().unwrap();
+                        (inner.assigned_v4.to_string(), inner.config.ipv6.clone())
+                    };
+                    pool.console.log(
+                        "account",
+                        format!("[pool] 账号 {id} 隧道已连接，IPv4 {v4}，IPv6 {v6}"),
+                    );
+                    true
+                }
+            };
+            Pool::spawn_supervisor(pool.clone(), worker, jobs, initially_connected);
         }
         {
             let ids: Vec<usize> = pool.snapshot().iter().map(|worker| worker.id).collect();
@@ -868,6 +1030,8 @@ impl Pool {
             http2: AtomicBool::new(opts.http2),
             next_id: AtomicUsize::new(1),
             rotate_secs: AtomicU64::new(0),
+            rotate_notify: Arc::new(Notify::new()),
+            shutdown_tx: watch::channel(false).0,
             device_name: opts.device_name,
             upstream: opts.upstream,
             resolve: opts.resolve,
@@ -900,6 +1064,40 @@ impl Pool {
         Pool::spawn_restarter(pool.clone());
     }
 
+    fn is_shutdown(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// 立刻停止连接池中所有账号、隧道、netstack、QUIC Endpoint 及后台监督任务。
+    pub fn shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+        self.rotate_secs.store(0, Ordering::Relaxed);
+        self.rotate_notify.notify_waiters();
+        self.connect_limit.close();
+        self.restart_limit.close();
+        let workers = {
+            let mut guard = self.workers.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for worker in workers {
+            worker.begin_draining();
+            worker.abort_drain();
+            worker.stopped.store(true, Ordering::Release);
+            worker.stop_notify.notify_waiters();
+            worker.retire();
+            worker.close_endpoints();
+        }
+        let mut queues = self.restart_queues.lock().unwrap();
+        queues.draining.clear();
+        queues.ready.clear();
+        drop(queues);
+        self.restart_wake.notify_waiters();
+    }
+
     fn transport(&self) -> Transport {
         if self.http2.load(Ordering::Relaxed) {
             Transport::Http2
@@ -913,22 +1111,83 @@ impl Pool {
     }
 
     async fn build_tunnel(&self, worker: &Arc<Worker>) -> crate::Result<()> {
+        if worker.stopped.load(Ordering::Acquire) {
+            return Err(crate::Error::Tunnel("账号已移除".into()));
+        }
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
         let config = worker.inner.lock().unwrap().config.clone();
         let key = DeviceKeypair::from_private_b64(&config.private_key)?;
-        let tunnel = tokio::time::timeout(
-            TUNNEL_CONNECT_TIMEOUT,
-            Tunnel::connect_via(&config, &key, self.transport(), worker.upstream.as_ref()),
-        )
-        .await
-        .map_err(|_| crate::Error::Tunnel("建立隧道超时".into()))??;
+        let transport = self.transport();
+        let quic_ep = match transport {
+            Transport::Http3 if worker.upstream.is_none() => {
+                let addr = crate::tunnel::quic_endpoint(&config)?;
+                Some(worker.get_or_create_quic_endpoint(addr.is_ipv6())?)
+            }
+            _ => None,
+        };
+        let mut shutdown_rx = self.shutdown_signal();
+        let tunnel = tokio::select! {
+            biased;
+            _ = wait_stopped(worker) => {
+                return Err(crate::Error::Tunnel("账号已移除".into()));
+            }
+            _ = wait_true(&mut shutdown_rx) => {
+                return Err(crate::Error::Tunnel("连接池已关闭".into()));
+            }
+            res = tokio::time::timeout(
+                TUNNEL_CONNECT_TIMEOUT,
+                Tunnel::connect_via_with_endpoint(
+                    &config,
+                    &key,
+                    transport,
+                    worker.upstream.as_ref(),
+                    quic_ep.as_ref(),
+                ),
+            ) => res.map_err(|_| crate::Error::Tunnel("建立隧道超时".into()))??,
+        };
+        if !tunnel.status().is_success() {
+            let status = tunnel.status();
+            drop(tunnel);
+            return Err(crate::Error::Tunnel(format!(
+                "CONNECT-IP 返回非 2xx 状态 HTTP {status}"
+            )));
+        }
+        if worker.stopped.load(Ordering::Acquire) || self.is_shutdown() {
+            drop(tunnel);
+            let msg = if self.is_shutdown() {
+                "连接池已关闭"
+            } else {
+                "账号已移除"
+            };
+            return Err(crate::Error::Tunnel(msg.into()));
+        }
         let v4 = tunnel.assigned_v4();
         let dead = tunnel.dead_signal();
         let net = netstack::spawn_with(tunnel.io(), v4, tunnel.assigned_v6(), self.resolve);
-        let mut inner = worker.inner.lock().unwrap();
-        inner.tunnel = Some(tunnel);
-        inner.net = Some(net);
-        inner.assigned_v4 = v4;
-        inner.dead = Some(dead);
+        let (old_net, old_tunnel) = {
+            let mut inner = worker.inner.lock().unwrap();
+            if worker.stopped.load(Ordering::Acquire) || self.is_shutdown() {
+                (Some(net), Some(tunnel))
+            } else {
+                let old_tunnel = inner.tunnel.replace(tunnel);
+                let old_net = inner.net.replace(net);
+                inner.assigned_v4 = v4;
+                inner.dead = Some(dead);
+                (old_net, old_tunnel)
+            }
+        };
+        if let Some(net) = old_net {
+            net.shutdown();
+        }
+        drop(old_tunnel);
+        if worker.stopped.load(Ordering::Acquire) {
+            return Err(crate::Error::Tunnel("账号已移除".into()));
+        }
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
         Ok(())
     }
 
@@ -936,30 +1195,71 @@ impl Pool {
         pool: Arc<Pool>,
         worker: Arc<Worker>,
         jobs: mpsc::UnboundedReceiver<RestartJob>,
+        initially_connected: bool,
     ) {
         let weak = Arc::downgrade(&pool);
         drop(pool);
         tokio::spawn(async move {
-            supervise(weak, worker, jobs).await;
+            supervise_with_initial(weak, worker, jobs, initially_connected).await;
         });
     }
 
     fn spawn_rotator(pool: Arc<Pool>) {
         let weak = Arc::downgrade(&pool);
+        let notify = Arc::clone(&pool.rotate_notify);
+        let mut shutdown_rx = pool.shutdown_signal();
         drop(pool);
         tokio::spawn(async move {
             let mut index = 0usize;
             loop {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 let secs = match weak.upgrade() {
-                    Some(pool) => pool.rotate_secs.load(Ordering::Relaxed),
+                    Some(pool) => {
+                        if pool.is_shutdown() {
+                            return;
+                        }
+                        pool.rotate_secs.load(Ordering::Relaxed)
+                    }
                     None => return,
                 };
                 if secs == 0 {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_true(&mut shutdown_rx) => return,
+                        _ = &mut notified => {
+                            let Some(pool) = weak.upgrade() else { return };
+                            if pool.is_shutdown() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
                     continue;
                 }
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+                let delay = jittered_rotate_delay(secs);
+                let woken = tokio::select! {
+                    biased;
+                    _ = wait_true(&mut shutdown_rx) => return,
+                    _ = &mut notified => true,
+                    _ = tokio::time::sleep(delay) => false,
+                };
+                if woken {
+                    let Some(pool) = weak.upgrade() else { return };
+                    if pool.is_shutdown() {
+                        return;
+                    }
+                    continue;
+                }
                 let Some(pool) = weak.upgrade() else { return };
+                if pool.is_shutdown() {
+                    return;
+                }
                 if pool.rotate_secs.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
@@ -970,8 +1270,14 @@ impl Pool {
                 let id = ids[index % ids.len()];
                 index += 1;
                 eprintln!("[pool] 重新注册账号 {id} 以更换出口");
-                if let Err(err) = pool.rotate(id).await {
-                    eprintln!("[pool] 账号 {id} 换出口失败: {err}");
+                tokio::select! {
+                    biased;
+                    _ = wait_true(&mut shutdown_rx) => return,
+                    res = pool.rotate(id) => {
+                        if let Err(err) = res {
+                            eprintln!("[pool] 账号 {id} 换出口失败: {err}");
+                        }
+                    }
                 }
             }
         });
@@ -980,6 +1286,7 @@ impl Pool {
     fn spawn_restarter(pool: Arc<Pool>) {
         let weak = Arc::downgrade(&pool);
         let wake = Arc::clone(&pool.restart_wake);
+        let mut shutdown_rx = pool.shutdown_signal();
         let interval = pool.restart.drain_check_interval;
         drop(pool);
         tokio::spawn(async move {
@@ -987,10 +1294,15 @@ impl Pool {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_true(&mut shutdown_rx) => return,
                     _ = ticker.tick() => {},
                     _ = wake.notified() => {},
                 }
                 let Some(pool) = weak.upgrade() else { return };
+                if pool.is_shutdown() {
+                    return;
+                }
                 pool.inspect_restart_queues();
             }
         });
@@ -1307,7 +1619,7 @@ impl Pool {
                 // 与阈值准入使用同一把锁，消除“检查后刚排空”的窗口。
                 let _inner = worker.inner.lock().unwrap();
                 if !worker.restart_pending.load(Ordering::Relaxed) {
-                    worker.rebuild.notify_one();
+                    worker.bump_reconnect_gen();
                 }
             }
         }
@@ -1465,6 +1777,25 @@ impl Pool {
     }
 
     pub async fn rotate(&self, id: usize) -> crate::Result<()> {
+        let upstream = self
+            .snapshot()
+            .into_iter()
+            .find(|w| id == 0 || w.id == id)
+            .and_then(|w| w.upstream.clone());
+        self.rotate_with(id, move |opts| async move {
+            register_with(upstream.as_ref(), &opts).await
+        })
+        .await
+    }
+
+    pub(crate) async fn rotate_with<F, Fut>(&self, id: usize, register_fn: F) -> crate::Result<()>
+    where
+        F: FnOnce(RegisterOptions) -> Fut,
+        Fut: std::future::Future<Output = crate::Result<WarpConfig>>,
+    {
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
         let workers = self.snapshot();
         let target = if id != 0 {
             workers.into_iter().find(|worker| worker.id == id)
@@ -1480,13 +1811,29 @@ impl Pool {
                 worker.id
             )));
         }
+        let mut shutdown_rx = self.shutdown_signal();
         let opts = RegisterOptions {
             device_name: Some(format!("{}-{}", self.device_name, worker.id)),
             ..Default::default()
         };
-        let fresh = register_with(worker.upstream.as_ref(), &opts).await?;
-        // 账号注册可能较慢，再次确认期间没有进入排空。
+        let fresh = tokio::select! {
+            biased;
+            _ = wait_true(&mut shutdown_rx) => {
+                return Err(crate::Error::Tunnel("连接池已关闭".into()));
+            }
+            _ = wait_stopped(&worker) => {
+                return Err(crate::Error::Tunnel("账号已移除".into()));
+            }
+            res = register_fn(opts) => res?,
+        };
+        // 账号注册可能较慢，再次确认期间没有关闭、移除或进入排空。
         let mut inner = worker.inner.lock().unwrap();
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
+        if worker.stopped.load(Ordering::Acquire) {
+            return Err(crate::Error::Tunnel("账号已移除".into()));
+        }
         if worker.restart_pending.load(Ordering::Relaxed) {
             return Err(crate::Error::Config(format!(
                 "账号 {} 已开始排空，取消换出口",
@@ -1495,7 +1842,7 @@ impl Pool {
         }
         inner.config = fresh;
         drop(inner);
-        worker.rebuild.notify_one();
+        worker.bump_config_gen();
         Ok(())
     }
 
@@ -1505,7 +1852,16 @@ impl Pool {
             return;
         }
         self.http2.store(on, Ordering::Relaxed);
-        self.reconnect(0);
+        for worker in self.snapshot() {
+            if !worker.restart_pending.load(Ordering::Relaxed)
+                && !worker.restart_busy.load(Ordering::Relaxed)
+            {
+                let _inner = worker.inner.lock().unwrap();
+                if !worker.restart_pending.load(Ordering::Relaxed) {
+                    worker.bump_config_gen();
+                }
+            }
+        }
     }
 
     pub fn set_listen(&self, addr: impl Into<String>) {
@@ -1538,6 +1894,7 @@ impl Pool {
             secs.max(MIN_ROTATE_SECS)
         };
         self.rotate_secs.store(secs, Ordering::Relaxed);
+        self.rotate_notify.notify_one();
     }
 
     pub async fn add_account(self: &Arc<Self>) -> crate::Result<usize> {
@@ -1567,9 +1924,41 @@ impl Pool {
 
     /// 添加一个账号。临时账号写入 STATE_DIR，重启时按 temporary.json 加载，不重新注册。
     pub async fn add_account_kind(self: &Arc<Self>, temporary: bool) -> crate::Result<usize> {
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
         let claim = self.claim_account(temporary);
         let id = claim.id();
-        match self.finish_add(claim, temporary).await {
+        let upstream = self.upstream.for_index(id.saturating_sub(1));
+        match self
+            .finish_add_with(claim, temporary, move |opts| async move {
+                register_with(upstream.as_ref(), &opts).await
+            })
+            .await
+        {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                self.release_reserved(id);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn add_account_with<F, Fut>(
+        self: &Arc<Self>,
+        register_fn: F,
+    ) -> crate::Result<usize>
+    where
+        F: FnOnce(RegisterOptions) -> Fut,
+        Fut: std::future::Future<Output = crate::Result<WarpConfig>>,
+    {
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
+        let claim = self.claim_account(false);
+        let id = claim.id();
+        match self.finish_add_with(claim, false, register_fn).await {
             Ok(id) => Ok(id),
             Err(err) => {
                 self.release_reserved(id);
@@ -1591,12 +1980,18 @@ impl Pool {
         AccountClaim::Fresh { id }
     }
 
-    async fn finish_add(
+    async fn finish_add_with<F, Fut>(
         self: &Arc<Self>,
         claim: AccountClaim,
         temporary: bool,
-    ) -> crate::Result<usize> {
+        register_fn: F,
+    ) -> crate::Result<usize>
+    where
+        F: FnOnce(RegisterOptions) -> Fut,
+        Fut: std::future::Future<Output = crate::Result<WarpConfig>>,
+    {
         let id = claim.id();
+        let mut shutdown_rx = self.shutdown_signal();
         let (config, message, note) = match claim {
             AccountClaim::Saved { config, .. } => (
                 config,
@@ -1608,8 +2003,16 @@ impl Pool {
                     device_name: Some(format!("{}-{id}", self.device_name)),
                     ..Default::default()
                 };
-                let upstream = self.upstream.for_index(id.saturating_sub(1));
-                let config = register_with(upstream.as_ref(), &opts).await?;
+                let config = tokio::select! {
+                    biased;
+                    _ = wait_true(&mut shutdown_rx) => {
+                        return Err(crate::Error::Tunnel("连接池已关闭".into()));
+                    }
+                    res = register_fn(opts) => res?,
+                };
+                if self.is_shutdown() {
+                    return Err(crate::Error::Tunnel("连接池已关闭".into()));
+                }
                 if let Some(dir) = &self.state_dir {
                     std::fs::create_dir_all(dir)
                         .map_err(|err| crate::Error::Config(err.to_string()))?;
@@ -1623,6 +2026,9 @@ impl Pool {
                 (config, message, note)
             }
         };
+        if self.is_shutdown() {
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
         if temporary {
             if let Some(dir) = &self.state_dir {
                 remember_saved_temporary(dir, id)?;
@@ -1641,6 +2047,10 @@ impl Pool {
         note: &str,
         message: &str,
     ) -> crate::Result<()> {
+        if self.is_shutdown() {
+            self.release_reserved(id);
+            return Err(crate::Error::Tunnel("连接池已关闭".into()));
+        }
         self.bump_next_id(id);
         let upstream = self.upstream.for_index(id.saturating_sub(1));
         let (worker, jobs) = Worker::new(id, config, upstream);
@@ -1649,11 +2059,16 @@ impl Pool {
         worker.set_stage("连接中");
         {
             let mut workers = self.workers.lock().unwrap();
+            if self.is_shutdown() {
+                drop(workers);
+                self.release_reserved(id);
+                return Err(crate::Error::Tunnel("连接池已关闭".into()));
+            }
             let position = workers.partition_point(|existing| existing.id < id);
             workers.insert(position, worker.clone());
         }
         self.release_reserved(id);
-        Pool::spawn_supervisor(self.clone(), worker, jobs);
+        Pool::spawn_supervisor(self.clone(), worker, jobs, false);
         self.console.log("account", message.to_string());
         Ok(())
     }
@@ -1834,7 +2249,7 @@ impl Pool {
         drop(workers);
         worker.stop_notify.notify_waiters();
         worker.retire();
-        worker.rebuild.notify_one();
+        worker.close_endpoints();
         self.scheduler.forget(id);
         let mut queues = self.restart_queues.lock().unwrap();
         queues.draining.retain(|queued| *queued != id);
@@ -2026,18 +2441,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // 释放连接池时立刻停止所有账号并拆掉旧隧道与 netstack，
-        // 打破 supervise 与 Worker.restart_tx 的自引用保持，避免任务与线程残留。
-        let workers = std::mem::take(self.workers.get_mut().unwrap_or_else(|e| e.into_inner()));
-        for worker in workers {
-            worker.begin_draining();
-            worker.abort_drain();
-            worker.stopped.store(true, Ordering::Release);
-            worker.stop_notify.notify_waiters();
-            worker.retire();
-            worker.rebuild.notify_one();
-        }
-        self.restart_wake.notify_waiters();
+        self.shutdown();
     }
 }
 
@@ -2169,19 +2573,62 @@ fn probe_target(configs: &[WarpConfig]) -> SocketAddr {
     SocketAddr::from((ip, 443))
 }
 
+#[cfg(test)]
 async fn supervise(
     pool: Weak<Pool>,
     worker: Arc<Worker>,
-    mut jobs: mpsc::UnboundedReceiver<RestartJob>,
+    jobs: mpsc::UnboundedReceiver<RestartJob>,
 ) {
+    let initially_connected = worker.dead_signal().is_some();
+    supervise_with_initial(pool, worker, jobs, initially_connected).await;
+}
+
+struct ReconnectState {
+    backoff: Duration,
+    last_connected: Option<Instant>,
+    config_gen_rx: watch::Receiver<u64>,
+    seen_config_gen: u64,
+    reconnect_gen_rx: watch::Receiver<u64>,
+    seen_reconnect_gen: u64,
+}
+
+async fn supervise_with_initial(
+    pool: Weak<Pool>,
+    worker: Arc<Worker>,
+    mut jobs: mpsc::UnboundedReceiver<RestartJob>,
+    initially_connected: bool,
+) {
+    let mut config_gen_rx = worker.config_gen_signal();
+    let mut reconnect_gen_rx = worker.reconnect_gen_signal();
+    let seen_config_gen = *config_gen_rx.borrow_and_update();
+    let seen_reconnect_gen = *reconnect_gen_rx.borrow_and_update();
+    let mut state = ReconnectState {
+        backoff: BASE_BACKOFF,
+        last_connected: initially_connected.then(Instant::now),
+        config_gen_rx,
+        seen_config_gen,
+        reconnect_gen_rx,
+        seen_reconnect_gen,
+    };
+    let mut pending_pre_delay = false;
+
     loop {
         if worker.stopped.load(Ordering::Relaxed) {
             worker.retire();
+            worker.close_endpoints();
             return;
         }
         let Some(current) = pool.upgrade() else {
+            worker.retire();
+            worker.close_endpoints();
             return;
         };
+        if current.is_shutdown() {
+            drop(current);
+            worker.retire();
+            worker.close_endpoints();
+            return;
+        }
         let health_every = current.health_interval;
         drop(current);
         if !worker.restart_pending.load(Ordering::Acquire) && worker_needs_warp_check(&worker) {
@@ -2190,6 +2637,7 @@ async fn supervise(
                 biased;
                 _ = wait_stopped(&worker) => {
                     worker.retire();
+                    worker.close_endpoints();
                     return;
                 }
                 confirmed = confirm_warp(&pool, &worker) => confirmed,
@@ -2197,6 +2645,7 @@ async fn supervise(
             if confirmed {
                 // Pool::start() 的首次建链不经过 reconnect_loop，也必须开始运行计时。
                 worker.mark_initial_ready();
+                state.last_connected = Some(Instant::now());
             }
             {
                 // 与 lease() 互斥，防止刚触发的排空被本次验证清除。
@@ -2213,7 +2662,8 @@ async fn supervise(
             // 等待排空时冻结健康检查和主动换出口，不触碰旧隧道。
             // 已执行过重启但失败时，改由后台重试循环取得新的并发名额。
             if worker.restart_attempted.load(Ordering::Acquire) {
-                if !reconnect_loop(&pool, &worker, &mut jobs).await {
+                if !reconnect_loop(&pool, &worker, &mut jobs, &mut state, false).await {
+                    worker.close_endpoints();
                     return;
                 }
                 continue;
@@ -2222,71 +2672,135 @@ async fn supervise(
                 biased;
                 _ = wait_stopped(&worker) => {
                     worker.retire();
+                    worker.close_endpoints();
                     return;
                 },
                 job = jobs.recv() => match job {
                     Some(job) => {
                         let result = graceful(&pool, &worker, &job).await;
+                        if result.is_ok() {
+                            state.last_connected = Some(Instant::now());
+                            state.backoff = BASE_BACKOFF;
+                            state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                        }
                         let _ = job.reply.send(result);
                     }
-                    None => return,
+                    None => {
+                        worker.close_endpoints();
+                        return;
+                    }
                 },
                 // 关闭阈值、移除实例时必须离开等待，重新核对 pending / stopped。
                 _ = worker.drain_finished.notified() => {},
-                _ = worker.rebuild.notified() => {},
+                new_gen = wait_gen_change(&mut state.config_gen_rx, state.seen_config_gen) => {
+                    state.seen_config_gen = new_gen;
+                    state.backoff = BASE_BACKOFF;
+                },
+                new_gen = wait_gen_change(&mut state.reconnect_gen_rx, state.seen_reconnect_gen) => {
+                    state.seen_reconnect_gen = new_gen;
+                },
             }
             continue;
         }
         let next_health = tokio::time::Instant::now() + health_every;
+        let mut need_pre_delay = std::mem::take(&mut pending_pre_delay);
         if let Some(mut dead) = worker.dead_signal() {
-            tokio::select! {
+            let cause = tokio::select! {
                 biased;
                 _ = wait_stopped(&worker) => {
                     worker.retire();
+                    worker.close_endpoints();
                     return;
                 },
                 job = jobs.recv() => {
                     match job {
                         Some(job) => {
                             let result = graceful(&pool, &worker, &job).await;
+                            if result.is_ok() {
+                                state.last_connected = Some(Instant::now());
+                                state.backoff = BASE_BACKOFF;
+                                state.seen_reconnect_gen =
+                                    *state.reconnect_gen_rx.borrow_and_update();
+                            }
                             let _ = job.reply.send(result);
                             continue;
                         }
-                        None => return,
+                        None => {
+                            worker.close_endpoints();
+                            return;
+                        }
                     }
                 }
                 _ = worker.drain_finished.notified() => continue,
-                _ = wait_true(&mut dead) => worker.retire(),
-                _ = worker.rebuild.notified() => worker.retire(),
+                _ = wait_true(&mut dead) => {
+                    worker.retire();
+                    Some(RebuildCause::TunnelDead)
+                }
+                new_gen = wait_gen_change(&mut state.config_gen_rx, state.seen_config_gen) => {
+                    state.seen_config_gen = new_gen;
+                    worker.retire();
+                    Some(RebuildCause::ConfigChanged)
+                }
+                new_gen = wait_gen_change(&mut state.reconnect_gen_rx, state.seen_reconnect_gen) => {
+                    state.seen_reconnect_gen = new_gen;
+                    let already_dead = *dead.borrow_and_update();
+                    worker.retire();
+                    Some(if already_dead {
+                        RebuildCause::TunnelDead
+                    } else {
+                        RebuildCause::ManualReconnect
+                    })
+                }
                 _ = tokio::time::sleep_until(next_health), if !health_every.is_zero() => {
                     let mut health_dead = dead.clone();
-                    let need_reconnect = tokio::select! {
+                    let cause = tokio::select! {
                         biased;
                         _ = wait_stopped(&worker) => {
                             worker.retire();
+                            worker.close_endpoints();
                             return;
                         }
                         job = jobs.recv() => match job {
                             Some(job) => {
                                 let result = graceful(&pool, &worker, &job).await;
+                                if result.is_ok() {
+                                    state.last_connected = Some(Instant::now());
+                                    state.backoff = BASE_BACKOFF;
+                                    state.seen_reconnect_gen =
+                                        *state.reconnect_gen_rx.borrow_and_update();
+                                }
                                 let _ = job.reply.send(result);
                                 continue;
                             }
-                            None => return,
+                            None => {
+                                worker.close_endpoints();
+                                return;
+                            }
                         },
                         _ = worker.drain_finished.notified() => continue,
                         _ = wait_true(&mut health_dead) => {
                             worker.retire();
-                            true
+                            Some(RebuildCause::TunnelDead)
                         }
-                        _ = worker.rebuild.notified() => {
+                        new_gen = wait_gen_change(&mut state.config_gen_rx, state.seen_config_gen) => {
+                            state.seen_config_gen = new_gen;
                             worker.retire();
-                            true
+                            Some(RebuildCause::ConfigChanged)
+                        }
+                        new_gen = wait_gen_change(&mut state.reconnect_gen_rx, state.seen_reconnect_gen) => {
+                            state.seen_reconnect_gen = new_gen;
+                            let already_dead = *health_dead.borrow_and_update();
+                            worker.retire();
+                            Some(if already_dead {
+                                RebuildCause::TunnelDead
+                            } else {
+                                RebuildCause::ManualReconnect
+                            })
                         }
                         ok = egress_health(&pool, &worker) => {
                             if ok {
                                 worker.health_failures.store(0, Ordering::Relaxed);
-                                false
+                                None
                             } else {
                                 let fails =
                                     worker.health_failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2298,20 +2812,32 @@ async fn supervise(
                                     eprintln!("{text}");
                                     account_log(&pool, text);
                                     worker.retire();
-                                    true
+                                    Some(RebuildCause::TunnelDead)
                                 } else {
-                                    false
+                                    None
                                 }
                             }
                         }
                     };
-                    if !need_reconnect {
+                    if cause.is_none() {
                         continue;
                     }
+                    cause
                 }
+            };
+            if let Some(cause) = cause {
+                let (next_b, pre_delay) = compute_reconnect_backoff(
+                    state.backoff,
+                    cause,
+                    state.last_connected,
+                    Instant::now(),
+                );
+                state.backoff = next_b;
+                need_pre_delay = pre_delay;
             }
         }
-        if !reconnect_loop(&pool, &worker, &mut jobs).await {
+        if !reconnect_loop(&pool, &worker, &mut jobs, &mut state, need_pre_delay).await {
+            worker.close_endpoints();
             return;
         }
     }
@@ -2352,12 +2878,57 @@ async fn reconnect_loop(
     pool: &Weak<Pool>,
     worker: &Arc<Worker>,
     jobs: &mut mpsc::UnboundedReceiver<RestartJob>,
+    state: &mut ReconnectState,
+    mut need_pre_delay: bool,
 ) -> bool {
-    let mut backoff = Duration::from_secs(1);
     loop {
         if worker.stopped.load(Ordering::Relaxed) {
             worker.retire();
             return false;
+        }
+        // 短命隧道抖动退出时先等待退避，防止秒断秒连打爆上游；
+        // 仅移除、关闭、重启指令或配置/传输变更可提前唤醒。
+        if need_pre_delay {
+            need_pre_delay = false;
+            let delay = jittered_backoff(state.backoff);
+            let text = format!(
+                "[pool] 账号 {} 短时断开，{:.1} 秒后重连",
+                worker.id,
+                delay.as_secs_f64()
+            );
+            eprintln!("{text}");
+            account_log(pool, text);
+            tokio::select! {
+                biased;
+                _ = wait_stopped(worker) => {
+                    worker.retire();
+                    return false;
+                },
+                job = jobs.recv() => match job {
+                    Some(job) => {
+                        let result = graceful(pool, worker, &job).await;
+                        if result.is_ok() {
+                            state.last_connected = Some(Instant::now());
+                            state.backoff = BASE_BACKOFF;
+                            state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                        }
+                        let _ = job.reply.send(result);
+                        return true;
+                    }
+                    None => return false,
+                },
+                new_gen = wait_gen_change(&mut state.config_gen_rx, state.seen_config_gen) => {
+                    state.seen_config_gen = new_gen;
+                    state.backoff = BASE_BACKOFF;
+                },
+                _ = tokio::time::sleep(delay) => {
+                    state.backoff = next_backoff(state.backoff);
+                }
+            }
+            if worker.stopped.load(Ordering::Relaxed) {
+                worker.retire();
+                return false;
+            }
         }
         // 手动或自动任务已占有实例的重启执行权时，监督器必须优先消费
         // 该任务，不能抢先自行连接并等待第二份名额，否则并发数为 1 会死锁。
@@ -2371,6 +2942,11 @@ async fn reconnect_loop(
                 job = jobs.recv() => match job {
                     Some(job) => {
                         let result = graceful(pool, worker, &job).await;
+                        if result.is_ok() {
+                            state.last_connected = Some(Instant::now());
+                            state.backoff = BASE_BACKOFF;
+                            state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                        }
                         let _ = job.reply.send(result);
                         return true;
                     }
@@ -2393,19 +2969,32 @@ async fn reconnect_loop(
                 job = jobs.recv() => match job {
                     Some(job) => {
                         let result = graceful(pool, worker, &job).await;
+                        if result.is_ok() {
+                            state.last_connected = Some(Instant::now());
+                            state.backoff = BASE_BACKOFF;
+                            state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                        }
                         let _ = job.reply.send(result);
                         return true;
                     }
                     None => return false,
                 },
                 _ = worker.drain_finished.notified() => {},
-                _ = worker.rebuild.notified() => {},
+                new_gen = wait_gen_change(&mut state.config_gen_rx, state.seen_config_gen) => {
+                    state.seen_config_gen = new_gen;
+                    state.backoff = BASE_BACKOFF;
+                },
             }
             continue;
         }
         let Some(current) = pool.upgrade() else {
             return false;
         };
+        if current.is_shutdown() {
+            drop(current);
+            worker.retire();
+            return false;
+        }
         let probe_timeout = current.restart.probe_timeout;
         worker.begin_draining();
         let initial_connect = matches!(
@@ -2430,6 +3019,11 @@ async fn reconnect_loop(
                 job = jobs.recv() => match job {
                     Some(job) => {
                         let result = graceful(pool, worker, &job).await;
+                        if result.is_ok() {
+                            state.last_connected = Some(Instant::now());
+                            state.backoff = BASE_BACKOFF;
+                            state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                        }
                         let _ = job.reply.send(result);
                         return true;
                     }
@@ -2454,6 +3048,11 @@ async fn reconnect_loop(
                 Some(job) => {
                     drop(restart_permit);
                     let result = graceful(pool, worker, &job).await;
+                    if result.is_ok() {
+                        state.last_connected = Some(Instant::now());
+                        state.backoff = BASE_BACKOFF;
+                        state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                    }
                     let _ = job.reply.send(result);
                     return true;
                 }
@@ -2465,7 +3064,7 @@ async fn reconnect_loop(
             Ok(permit) => permit,
             Err(_) => return false,
         };
-        if worker.stopped.load(Ordering::Relaxed) {
+        if worker.stopped.load(Ordering::Relaxed) || current.is_shutdown() {
             worker.retire();
             return false;
         }
@@ -2495,6 +3094,8 @@ async fn reconnect_loop(
                     );
                     current.finish_reconnect(worker);
                     worker.clear_stage();
+                    state.last_connected = Some(Instant::now());
+                    state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
                     eprintln!("{text}");
                     current.console.log("account", text);
                     return true;
@@ -2509,14 +3110,15 @@ async fn reconnect_loop(
                 }
             },
         };
+        let delay = jittered_backoff(state.backoff);
         if let Some(err) = failure {
             if initial_connect {
                 worker.set_stage("连接失败，重试中");
             }
             let text = format!(
-                "[pool] 账号 {} 尚未就绪: {err}，{} 秒后重试",
+                "[pool] 账号 {} 尚未就绪: {err}，{:.1} 秒后重试",
                 worker.id,
-                backoff.as_secs()
+                delay.as_secs_f64()
             );
             eprintln!("{text}");
             current.console.log("account", text);
@@ -2524,26 +3126,36 @@ async fn reconnect_loop(
         drop(permit);
         drop(restart_permit);
         drop(current);
+        // 普通 reconnect() 不能绕过退避等待；只有移除、关闭、配置/传输变更或显式重启任务才立即唤醒。
         tokio::select! {
             biased;
             _ = wait_stopped(worker) => {
                 worker.retire();
                 return false;
             },
-            _ = tokio::time::sleep(backoff) => {}
-            _ = worker.rebuild.notified() => {}
             job = jobs.recv() => {
                 match job {
                     Some(job) => {
                         let result = graceful(pool, worker, &job).await;
+                        if result.is_ok() {
+                            state.last_connected = Some(Instant::now());
+                            state.backoff = BASE_BACKOFF;
+                            state.seen_reconnect_gen = *state.reconnect_gen_rx.borrow_and_update();
+                        }
                         let _ = job.reply.send(result);
                         return true;
                     }
                     None => return false,
                 }
             }
+            new_gen = wait_gen_change(&mut state.config_gen_rx, state.seen_config_gen) => {
+                state.seen_config_gen = new_gen;
+                state.backoff = BASE_BACKOFF;
+            }
+            _ = tokio::time::sleep(delay) => {
+                state.backoff = next_backoff(state.backoff);
+            }
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -2631,17 +3243,6 @@ async fn restart_in_place(
             );
             worker.retire();
             Err(err)
-        }
-    }
-}
-
-async fn wait_true(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow_and_update() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
         }
     }
 }
@@ -3562,8 +4163,21 @@ mod restart_queue_tests {
         let permit = pool.restart_limit.clone().acquire_owned().await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let weak = Arc::downgrade(&pool);
-        let task =
-            tokio::spawn(async move { super::reconnect_loop(&weak, &worker, &mut rx).await });
+        let task = tokio::spawn(async move {
+            let mut config_gen_rx = worker.config_gen_signal();
+            let mut reconnect_gen_rx = worker.reconnect_gen_signal();
+            let seen_config_gen = *config_gen_rx.borrow_and_update();
+            let seen_reconnect_gen = *reconnect_gen_rx.borrow_and_update();
+            let mut state = super::ReconnectState {
+                backoff: super::BASE_BACKOFF,
+                last_connected: None,
+                config_gen_rx,
+                seen_config_gen,
+                reconnect_gen_rx,
+                seen_reconnect_gen,
+            };
+            super::reconnect_loop(&weak, &worker, &mut rx, &mut state, false).await
+        });
         tokio::task::yield_now().await;
         workers[0].restart_busy.store(true, Ordering::Release);
         let (reply, result) = tokio::sync::oneshot::channel();
@@ -4144,5 +4758,280 @@ mod resource_leak_tests {
             .await
             .expect("测试结束释放 Pool 后监督任务应退出")
             .unwrap();
+    }
+
+    #[test]
+    fn backoff_exponential_growth_and_cap() {
+        let mut b = BASE_BACKOFF;
+        let mut seq = vec![b];
+        for _ in 0..10 {
+            b = next_backoff(b);
+            seq.push(b);
+        }
+        assert_eq!(seq[0], Duration::from_secs(2));
+        assert_eq!(seq[1], Duration::from_secs(4));
+        assert_eq!(seq[2], Duration::from_secs(8));
+        assert_eq!(seq[3], Duration::from_secs(16));
+        assert_eq!(seq[4], Duration::from_secs(32));
+        assert_eq!(seq[5], Duration::from_secs(64));
+        assert_eq!(seq[6], Duration::from_secs(128));
+        assert_eq!(seq[7], Duration::from_secs(256));
+        assert_eq!(seq[8], MAX_BACKOFF);
+        assert_eq!(seq[9], MAX_BACKOFF);
+        assert_eq!(seq[10], MAX_BACKOFF);
+    }
+
+    #[test]
+    fn jittered_backoff_bounds_and_spread() {
+        assert_eq!(
+            jittered_backoff(Duration::from_millis(200)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            jittered_backoff(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+
+        let cap = Duration::from_secs(64);
+        let mut min_seen = Duration::MAX;
+        let mut max_seen = Duration::ZERO;
+        for _ in 0..200 {
+            let d = jittered_backoff(cap);
+            assert!(d >= Duration::from_secs(32), "below cap/2: {d:?}");
+            assert!(d <= cap, "above cap: {d:?}");
+            min_seen = min_seen.min(d);
+            max_seen = max_seen.max(d);
+        }
+        assert!(
+            max_seen > min_seen,
+            "期望退避时间带抖动分布，实际恒定 {min_seen:?}"
+        );
+    }
+
+    #[test]
+    fn anti_flapping_keeps_backoff_for_short_lived_tunnels() {
+        let now = Instant::now();
+        let short_lived = now.checked_sub(Duration::from_secs(5));
+        let stable_start = now.checked_sub(STABLE_TUNNEL);
+        let escalated = Duration::from_secs(32);
+
+        let (next, delay) =
+            compute_reconnect_backoff(escalated, RebuildCause::TunnelDead, short_lived, now);
+        assert_eq!(next, escalated);
+        assert!(delay);
+
+        let (next, delay) =
+            compute_reconnect_backoff(escalated, RebuildCause::TunnelDead, None, now);
+        assert_eq!(next, escalated);
+        assert!(delay);
+
+        let (next, delay) =
+            compute_reconnect_backoff(escalated, RebuildCause::TunnelDead, stable_start, now);
+        assert_eq!(next, BASE_BACKOFF);
+        assert!(!delay);
+
+        let (next, delay) =
+            compute_reconnect_backoff(escalated, RebuildCause::ConfigChanged, short_lived, now);
+        assert_eq!(next, BASE_BACKOFF);
+        assert!(!delay);
+
+        let (next, delay) = compute_reconnect_backoff(
+            BASE_BACKOFF,
+            RebuildCause::ManualReconnect,
+            short_lived,
+            now,
+        );
+        assert_eq!(next, BASE_BACKOFF);
+        assert!(!delay);
+
+        let (next, delay) =
+            compute_reconnect_backoff(escalated, RebuildCause::ManualReconnect, short_lived, now);
+        assert_eq!(next, escalated);
+        assert!(delay);
+
+        let (next, delay) =
+            compute_reconnect_backoff(escalated, RebuildCause::ManualReconnect, stable_start, now);
+        assert_eq!(next, BASE_BACKOFF);
+        assert!(!delay);
+    }
+
+    #[test]
+    fn rotate_delay_is_jittered_and_clamped() {
+        for _ in 0..20 {
+            assert_eq!(
+                jittered_rotate_delay(10),
+                Duration::from_secs(MIN_ROTATE_SECS)
+            );
+        }
+        for _ in 0..100 {
+            let d = jittered_rotate_delay(MIN_ROTATE_SECS);
+            assert!(d >= Duration::from_secs(60), "below min: {d:?}");
+            assert!(d <= Duration::from_secs(69), "above +15%: {d:?}");
+        }
+        let mut min_seen = Duration::MAX;
+        let mut max_seen = Duration::ZERO;
+        for _ in 0..200 {
+            let d = jittered_rotate_delay(300);
+            assert!(d >= Duration::from_secs(255), "below -15%: {d:?}");
+            assert!(d <= Duration::from_secs(345), "above +15%: {d:?}");
+            min_seen = min_seen.min(d);
+            max_seen = max_seen.max(d);
+        }
+        assert!(
+            max_seen > min_seen,
+            "期望自动轮换延迟带抖动分布，实际恒定 {min_seen:?}"
+        );
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn closed_loopback_config(id: &str) -> WarpConfig {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let kp = DeviceKeypair::generate();
+        WarpConfig {
+            private_key: kp.private_b64().expect("private_b64"),
+            endpoint_v4: "127.0.0.1".into(),
+            endpoint_v6: String::new(),
+            endpoint_h2_v4: addr.to_string(),
+            endpoint_h2_v6: String::new(),
+            endpoint_pub_key: String::new(),
+            id: id.into(),
+            access_token: "tok".into(),
+            ipv4: "100.96.0.2/32".into(),
+            ipv6: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_add_and_rotate() {
+        let pool = Pool::new(Vec::new(), true).await;
+        pool.shutdown();
+
+        let add_err = pool
+            .add_account_with(|_opts| async move { Ok(WarpConfig::default()) })
+            .await
+            .expect_err("关闭后不应再添加账号");
+        assert!(add_err.to_string().contains("关闭"), "意外错误: {add_err}");
+        assert!(pool.status().accounts.is_empty());
+
+        let rot_err = pool
+            .rotate(1)
+            .await
+            .expect_err("关闭后不应再执行 rotate");
+        assert!(rot_err.to_string().contains("关闭"), "意外错误: {rot_err}");
+    }
+
+    #[tokio::test]
+    async fn add_account_cancelled_mid_registration_by_shutdown() {
+        let pool = Pool::new(Vec::new(), true).await;
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let pool_task = pool.clone();
+        let started_bg = started.clone();
+        let dropped_bg = dropped.clone();
+        let handle = tokio::spawn(async move {
+            pool_task
+                .add_account_with(move |_opts| async move {
+                    let _guard = DropFlag(dropped_bg);
+                    started_bg.notify_one();
+                    std::future::pending::<crate::Result<WarpConfig>>().await
+                })
+                .await
+        });
+
+        started.notified().await;
+        pool.shutdown();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("shutdown 必须及时取消在途注册")
+            .unwrap()
+            .expect_err("shutdown 后应返回错误");
+        assert!(err.to_string().contains("关闭"), "意外错误: {err}");
+        assert!(dropped.load(Ordering::SeqCst), "在途注册 future 必须被释放");
+        assert!(pool.status().accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rotate_cancelled_mid_registration_by_shutdown() {
+        let cfg = closed_loopback_config("rot-shutdown-1").await;
+        let pool = Pool::new(vec![cfg], true).await;
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let pool_task = pool.clone();
+        let started_bg = started.clone();
+        let dropped_bg = dropped.clone();
+        let handle = tokio::spawn(async move {
+            pool_task
+                .rotate_with(1, move |_opts| async move {
+                    let _guard = DropFlag(dropped_bg);
+                    started_bg.notify_one();
+                    std::future::pending::<crate::Result<WarpConfig>>().await
+                })
+                .await
+        });
+
+        started.notified().await;
+        pool.shutdown();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("shutdown 必须及时取消在途 rotate 注册")
+            .unwrap()
+            .expect_err("shutdown 后应返回错误");
+        assert!(err.to_string().contains("关闭"), "意外错误: {err}");
+        assert!(dropped.load(Ordering::SeqCst), "在途注册 future 必须被释放");
+    }
+
+    #[tokio::test]
+    async fn rotate_cancelled_mid_registration_by_remove_account() {
+        let cfg1 = closed_loopback_config("rot-remove-1").await;
+        let cfg2 = closed_loopback_config("rot-remove-2").await;
+        let pool = Pool::new(vec![cfg1, cfg2], true).await;
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let pool_task = pool.clone();
+        let started_bg = started.clone();
+        let dropped_bg = dropped.clone();
+        let handle = tokio::spawn(async move {
+            pool_task
+                .rotate_with(1, move |_opts| async move {
+                    let _guard = DropFlag(dropped_bg);
+                    started_bg.notify_one();
+                    std::future::pending::<crate::Result<WarpConfig>>().await
+                })
+                .await
+        });
+
+        started.notified().await;
+        pool.remove_account(1).expect("remove account 1");
+
+        let err = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("移除账号必须及时取消在途 rotate 注册")
+            .unwrap()
+            .expect_err("移除后应返回错误");
+        assert!(err.to_string().contains("移除"), "意外错误: {err}");
+        assert!(dropped.load(Ordering::SeqCst), "在途注册 future 必须被释放");
+
+        let accounts = pool.status().accounts;
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, 2);
+
+        pool.shutdown();
     }
 }

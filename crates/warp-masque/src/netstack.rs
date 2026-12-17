@@ -297,6 +297,14 @@ impl NetHandle {
         }
     }
 
+    /// 主动请求 netstack actor 线程退出，即使外部仍持有 `TcpConn` 句柄也会立刻释放资源。
+    pub fn shutdown(&self) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.feeder.0.abort();
+        }
+        let _ = self.cmd.send(Cmd::Shutdown);
+    }
+
     /// Resolve a hostname to an IP address through the tunnel.
     pub async fn resolve(&self, name: &str) -> Result<IpAddr, String> {
         let (reply, rx) = oneshot::channel();
@@ -1035,7 +1043,14 @@ impl Actor {
                         self.sockets.remove(conn.socket_handle);
                     }
                 }
+                let dns_sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
                 for pending in self.dns_pending.drain(..) {
+                    if let QuerySlot::Pending(query) = pending.v4 {
+                        dns_sock.cancel_query(query);
+                    }
+                    if let QuerySlot::Pending(query) = pending.v6 {
+                        dns_sock.cancel_query(query);
+                    }
                     let _ = pending.reply.send(Err("tunnel closed".into()));
                 }
             }
@@ -1332,7 +1347,22 @@ impl Actor {
 
     fn service_dns(&mut self) -> bool {
         let dns_handle = self.dns_handle;
-        for pending in &mut self.dns_pending {
+        let mut did_work = false;
+        let mut index = 0;
+        while index < self.dns_pending.len() {
+            if self.dns_pending[index].reply.is_closed() {
+                let pending = self.dns_pending.remove(index);
+                let sock = self.sockets.get_mut::<dns::Socket>(dns_handle);
+                if let QuerySlot::Pending(query) = pending.v4 {
+                    sock.cancel_query(query);
+                }
+                if let QuerySlot::Pending(query) = pending.v6 {
+                    sock.cancel_query(query);
+                }
+                did_work = true;
+                continue;
+            }
+            let pending = &mut self.dns_pending[index];
             for slot in [&mut pending.v4, &mut pending.v6] {
                 let QuerySlot::Pending(query) = slot else {
                     continue;
@@ -1346,8 +1376,9 @@ impl Actor {
                     Err(dns::GetQueryResultError::Failed) => *slot = QuerySlot::Failed,
                 }
             }
+            index += 1;
         }
-        self.finish_ready_dns()
+        self.finish_ready_dns() || did_work
     }
 }
 
@@ -1910,6 +1941,30 @@ mod cancellation_tests {
         drop(rx);
         actor.service_sockets();
         assert!(actor.conns.is_empty(), "取消的半开连接必须被清理");
+    }
+
+    #[test]
+    fn dropped_dns_receiver_cancels_query_and_frees_slot() {
+        let mut actor = Actor::new(
+            TunnelIo::H2(crate::h2tunnel::dummy_h2_io()),
+            1280,
+            Ipv4Addr::new(172, 16, 0, 2),
+            None,
+            ResolvePreference::Ipv4Only,
+        );
+        assert!(actor.dns_pending.is_empty());
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor.handle_cmd(Cmd::Resolve {
+            name: "example.com".into(),
+            reply: reply_tx,
+        });
+        assert_eq!(actor.dns_pending.len(), 1);
+
+        // 模拟调用方 resolve() 超时取消后，DNS 查询槽位必须被及时撤销释放。
+        drop(reply_rx);
+        assert!(actor.service_dns());
+        assert!(actor.dns_pending.is_empty(), "被取消的 DNS 查询必须被清理");
     }
 
     struct LoopbackPair {

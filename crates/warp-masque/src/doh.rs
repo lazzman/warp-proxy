@@ -32,8 +32,7 @@ pub async fn resolve_a(host: &str) -> Result<Vec<IpAddr>> {
     let doh_addr: SocketAddr = format!("{DOH_IP}:443")
         .parse()
         .map_err(|e| Error::Config(format!("doh addr: {e}")))?;
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
+    let client = crate::register::base_http_builder()
         .connect_timeout(DOH_CONNECT_TIMEOUT)
         .timeout(DOH_REQUEST_TIMEOUT)
         .resolve(DOH_SNI, doh_addr)

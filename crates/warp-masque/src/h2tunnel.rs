@@ -15,15 +15,15 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::config::{WarpConfig, DEFAULT_ENDPOINT_H2_V4};
 use crate::error::{Error, Result};
 use crate::keys::DeviceKeypair;
 use crate::tls::tunnel_client_config;
 use crate::tunnel::{
-    decode_varint, encode_varint, parse_assigned_v4, parse_assigned_v6, AbortOnDrop, Tunnel,
-    TunnelIo, CONNECT_SNI, CONNECT_URI, MASQUE_PORT,
+    decode_varint, encode_varint, parse_assigned_v4, parse_assigned_v6, wait_true, AbortOnDrop,
+    OnDrop, Tunnel, TunnelIo, CONNECT_SNI, CONNECT_TIMEOUT, CONNECT_URI, MASQUE_PORT,
 };
 
 /// DATAGRAM capsule type (RFC 9297).
@@ -104,132 +104,158 @@ impl H2Io {
     }
 }
 
+fn h2_endpoint(cfg: &WarpConfig) -> Result<SocketAddr> {
+    let v4 = if cfg.endpoint_h2_v4.trim().is_empty() {
+        DEFAULT_ENDPOINT_H2_V4
+    } else {
+        cfg.endpoint_h2_v4.trim()
+    };
+    if let Ok(addr) = v4.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let ip: Ipv4Addr = v4
+        .parse()
+        .map_err(|e| Error::Config(format!("endpoint_h2_v4 {v4:?}: {e}")))?;
+    Ok(SocketAddr::from((ip, MASQUE_PORT)))
+}
+
 /// Establish the MASQUE tunnel over HTTP/2.
 pub async fn connect_h2(
     cfg: &WarpConfig,
     kp: &DeviceKeypair,
     upstream: Option<&crate::upstream::UpstreamProxy>,
 ) -> Result<Tunnel> {
-    let ep = {
-        let v4 = if cfg.endpoint_h2_v4.trim().is_empty() {
-            DEFAULT_ENDPOINT_H2_V4
-        } else {
-            cfg.endpoint_h2_v4.trim()
-        };
-        let ip: Ipv4Addr = v4
-            .parse()
-            .map_err(|e| Error::Config(format!("endpoint_h2_v4 {v4:?}: {e}")))?;
-        SocketAddr::from((ip, MASQUE_PORT))
-    };
-
-    // TCP + TLS (ALPN h2), same mTLS identity + endpoint pinning as HTTP/3.
-    let tcp = if let Some(upstream) = upstream {
-        crate::upstream::connect_via(upstream, ep)
-            .await
-            .map_err(|err| Error::Tunnel(format!("经上游连接 MASQUE 失败: {err}")))?
-    } else {
-        TcpStream::connect(ep).await?
-    };
-    tcp.set_nodelay(true).ok();
+    let ep = h2_endpoint(cfg)?;
     let tls_cfg = tunnel_client_config(cfg, kp, &[b"h2"])?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
     let server_name = rustls::pki_types::ServerName::try_from(CONNECT_SNI)
         .map_err(|e| Error::Tunnel(format!("sni: {e}")))?;
-    let tls = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| Error::Tunnel(format!("h2 tls handshake: {e}")))?;
-
-    let mut builder = h2::client::Builder::new();
-    builder
-        .initial_window_size(H2_STREAM_WINDOW)
-        .initial_connection_window_size(H2_CONN_WINDOW)
-        .max_frame_size(H2_MAX_FRAME_SIZE)
-        .max_send_buffer_size(1024 * 1024);
-    let (mut send_req, mut connection) = builder
-        .handshake(tls)
-        .await
-        .map_err(|e| Error::Tunnel(format!("h2 handshake: {e}")))?;
-    let ping_pong = connection.ping_pong();
-    // 连接结束或 PING 超时时立即发出死亡信号，并由 AbortOnDrop 在握手失败/释放时中止驱动任务。
-    let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
-    let dead_tx = Arc::new(dead_tx);
-    let driver_dead = Arc::clone(&dead_tx);
-    let conn_driver = AbortOnDrop(tokio::spawn(async move {
-        let ping_loop = async move {
-            let Some(mut ping_pong) = ping_pong else {
-                std::future::pending::<()>().await;
-                return;
-            };
-            let mut ticker = tokio::time::interval_at(
-                tokio::time::Instant::now() + H2_PING_INTERVAL,
-                H2_PING_INTERVAL,
-            );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                match tokio::time::timeout(H2_PING_TIMEOUT, ping_pong.ping(h2::Ping::opaque()))
-                    .await
-                {
-                    Ok(Ok(_)) => {}
-                    _ => break,
-                }
-            }
-        };
-        tokio::select! {
-            _ = connection => {}
-            _ = ping_loop => {}
-        }
-        let _ = driver_dead.send(true);
-    }));
-
-    // Cloudflare's H2 endpoint does NOT advertise RFC 8441 extended CONNECT;
-    // it uses a *plain* CONNECT to the authority plus the `cf-connect-proto`
-    // header to select connect-ip (verified: the server sets
-    // SETTINGS_ENABLE_CONNECT_PROTOCOL=false, so sending `:protocol` is RST'd).
-    let req = http::Request::builder()
-        .method(http::Method::CONNECT)
-        .uri(CONNECT_URI)
-        .header("user-agent", "")
-        .header("cf-connect-proto", "cf-connect-ip")
-        .header("pq-enabled", "false")
-        .header("capsule-protocol", "?1")
-        .body(())
-        .map_err(|e| Error::Tunnel(format!("build request: {e}")))?;
-
-    let (resp_fut, send_stream) = send_req
-        .send_request(req, false)
-        .map_err(|e| Error::Tunnel(format!("send extended CONNECT: {e}")))?;
-    let resp = resp_fut
-        .await
-        .map_err(|e| Error::Tunnel(format!("recv response: {e}")))?;
-    let status = resp.status();
-    let recv_stream = resp.into_body();
-
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(H2_QUEUE_CAP);
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(H2_QUEUE_CAP);
-    let writer = AbortOnDrop(tokio::spawn(writer_loop(
-        send_stream,
-        out_rx,
-        Arc::clone(&dead_tx),
-    )));
-    let reader = AbortOnDrop(tokio::spawn(reader_loop(recv_stream, in_tx, dead_tx)));
-
-    let io = H2Io {
-        out: out_tx,
-        in_rx: Arc::new(Mutex::new(in_rx)),
-    };
     let assigned_v4 = parse_assigned_v4(&cfg.ipv4)?;
     let assigned_v6 = parse_assigned_v6(&cfg.ipv6);
 
-    Ok(Tunnel::from_parts(
-        TunnelIo::H2(io),
-        status,
-        assigned_v4,
-        assigned_v6,
-        dead_rx,
-        vec![Box::new(conn_driver), Box::new(writer), Box::new(reader)],
-    ))
+    tokio::time::timeout(CONNECT_TIMEOUT, async move {
+        // TCP + TLS (ALPN h2), same mTLS identity + endpoint pinning as HTTP/3.
+        let tcp = if let Some(upstream) = upstream {
+            crate::upstream::connect_via(upstream, ep)
+                .await
+                .map_err(|err| Error::Tunnel(format!("经上游连接 MASQUE 失败: {err}")))?
+        } else {
+            TcpStream::connect(ep).await?
+        };
+        tcp.set_nodelay(true).ok();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| Error::Tunnel(format!("h2 tls handshake: {e}")))?;
+
+        let mut builder = h2::client::Builder::new();
+        builder
+            .initial_window_size(H2_STREAM_WINDOW)
+            .initial_connection_window_size(H2_CONN_WINDOW)
+            .max_frame_size(H2_MAX_FRAME_SIZE)
+            .max_send_buffer_size(1024 * 1024);
+        let (mut send_req, mut connection) = builder
+            .handshake(tls)
+            .await
+            .map_err(|e| Error::Tunnel(format!("h2 handshake: {e}")))?;
+        let ping_pong = connection.ping_pong();
+
+        // 连接、PING 保活或 CONNECT 流任一结束时，通过 stream_dead 联动退出 conn_driver，
+        // 立刻释放底层 TCP 套接字并同步通知 writer/reader 与外部 dead_rx。
+        let (dead_tx, dead_rx) = watch::channel(false);
+        let (stream_dead_tx, mut stream_dead_rx) = watch::channel(false);
+        let conn_stream_dead_tx = stream_dead_tx.clone();
+        let conn_driver = AbortOnDrop(tokio::spawn(async move {
+            let _notify_stream_dead = OnDrop::new(move || {
+                let _ = conn_stream_dead_tx.send_replace(true);
+            });
+            let ping_loop = async move {
+                let Some(mut ping_pong) = ping_pong else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + H2_PING_INTERVAL,
+                    H2_PING_INTERVAL,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    match tokio::time::timeout(H2_PING_TIMEOUT, ping_pong.ping(h2::Ping::opaque()))
+                        .await
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => break,
+                    }
+                }
+            };
+            {
+                tokio::select! {
+                    _ = connection => {}
+                    _ = ping_loop => {}
+                    _ = wait_true(&mut stream_dead_rx) => {}
+                }
+            }
+            // connection 在上方作用域已释放，立刻关闭底层 TCP。
+            let _ = dead_tx.send(true);
+        }));
+
+        // Cloudflare's H2 endpoint does NOT advertise RFC 8441 extended CONNECT;
+        // it uses a *plain* CONNECT to the authority plus the `cf-connect-proto`
+        // header to select connect-ip (verified: the server sets
+        // SETTINGS_ENABLE_CONNECT_PROTOCOL=false, so sending `:protocol` is RST'd).
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(CONNECT_URI)
+            .header("user-agent", "")
+            .header("cf-connect-proto", "cf-connect-ip")
+            .header("pq-enabled", "false")
+            .header("capsule-protocol", "?1")
+            .body(())
+            .map_err(|e| Error::Tunnel(format!("build request: {e}")))?;
+
+        let (resp_fut, send_stream) = send_req
+            .send_request(req, false)
+            .map_err(|e| Error::Tunnel(format!("send extended CONNECT: {e}")))?;
+        let resp = resp_fut
+            .await
+            .map_err(|e| Error::Tunnel(format!("recv response: {e}")))?;
+        let status = resp.status();
+        let recv_stream = resp.into_body();
+
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(H2_QUEUE_CAP);
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(H2_QUEUE_CAP);
+        let writer_stop_rx = stream_dead_tx.subscribe();
+        let reader_stop_rx = stream_dead_tx.subscribe();
+        let writer = AbortOnDrop(tokio::spawn(writer_loop(
+            send_stream,
+            out_rx,
+            stream_dead_tx.clone(),
+            writer_stop_rx,
+        )));
+        let reader = AbortOnDrop(tokio::spawn(reader_loop(
+            recv_stream,
+            in_tx,
+            stream_dead_tx,
+            reader_stop_rx,
+        )));
+
+        let io = H2Io {
+            out: out_tx,
+            in_rx: Arc::new(Mutex::new(in_rx)),
+        };
+
+        Ok(Tunnel::from_parts(
+            TunnelIo::H2(io),
+            status,
+            assigned_v4,
+            assigned_v6,
+            dead_rx,
+            vec![Box::new(conn_driver), Box::new(writer), Box::new(reader)],
+        ))
+    })
+    .await
+    .map_err(|_| Error::Tunnel("h2 connect timeout".into()))?
 }
 
 /// Frame an IP packet as a DATAGRAM capsule. Cloudflare's H2 quirk: the capsule
@@ -276,23 +302,35 @@ fn parse_capsule(buf: &[u8]) -> CapsuleParse {
 async fn writer_loop(
     mut send: h2::SendStream<Bytes>,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
-    dead_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    stream_dead_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
-    while let Some(pkt) = out_rx.recv().await {
+    let _notify_dead = OnDrop::new(move || {
+        let _ = stream_dead_tx.send_replace(true);
+    });
+    loop {
+        let pkt = tokio::select! {
+            biased;
+            _ = wait_true(&mut stop_rx) => break,
+            pkt = out_rx.recv() => match pkt {
+                Some(p) => p,
+                None => break,
+            },
+        };
         let cap = encode_datagram_capsule(&pkt);
 
         send.reserve_capacity(cap.len());
         while send.capacity() < cap.len() {
-            match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
-                Some(Ok(_)) => {}
-                _ => {
-                    let _ = dead_tx.send(true);
-                    return; // stream/connection closed
-                }
+            tokio::select! {
+                biased;
+                _ = wait_true(&mut stop_rx) => return,
+                res = std::future::poll_fn(|cx| send.poll_capacity(cx)) => match res {
+                    Some(Ok(_)) => {}
+                    _ => return, // stream/connection closed
+                },
             }
         }
         if send.send_data(Bytes::from(cap), false).is_err() {
-            let _ = dead_tx.send(true);
             return;
         }
     }
@@ -303,13 +341,21 @@ async fn writer_loop(
 async fn reader_loop(
     mut recv: h2::RecvStream,
     in_tx: mpsc::Sender<Vec<u8>>,
-    dead_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    stream_dead_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
+    let _notify_dead = OnDrop::new(move || {
+        let _ = stream_dead_tx.send_replace(true);
+    });
     let mut buf = BytesMut::with_capacity(8 * 1024);
-    while let Some(chunk) = recv.data().await {
-        let data = match chunk {
-            Ok(d) => d,
-            Err(_) => break,
+    loop {
+        let data = tokio::select! {
+            biased;
+            _ = wait_true(&mut stop_rx) => break,
+            chunk = recv.data() => match chunk {
+                Some(Ok(d)) => d,
+                _ => break,
+            },
         };
         let chunk_len = data.len();
         buf.extend_from_slice(&data);
@@ -317,18 +363,20 @@ async fn reader_loop(
         loop {
             match parse_capsule(&buf) {
                 CapsuleParse::Incomplete => break,
-                CapsuleParse::TooLarge => {
-                    let _ = dead_tx.send(true);
-                    return;
-                }
+                CapsuleParse::TooLarge => return,
                 CapsuleParse::Ready(ctype, voff, total) => {
                     if ctype == CAPSULE_DATAGRAM {
                         // 在投递给有界队列后再归还流控额度，保持真正的 HTTP/2 下行背压。
                         let packet = buf[voff..total].to_vec();
                         buf.advance(total);
-                        if in_tx.send(packet).await.is_err() {
-                            let _ = dead_tx.send(true);
-                            return;
+                        tokio::select! {
+                            biased;
+                            _ = wait_true(&mut stop_rx) => return,
+                            res = in_tx.send(packet) => {
+                                if res.is_err() {
+                                    return;
+                                }
+                            }
                         }
                     } else {
                         buf.advance(total);
@@ -342,7 +390,6 @@ async fn reader_loop(
             buf = BytesMut::with_capacity(8 * 1024);
         }
     }
-    let _ = dead_tx.send(true);
 }
 
 #[cfg(test)]
@@ -428,12 +475,18 @@ mod tests {
             .initial_connection_window_size(H2_CONN_WINDOW)
             .max_frame_size(H2_MAX_FRAME_SIZE);
         let (mut send_req, connection) = builder.handshake(client_io).await.unwrap();
-        let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
-        let dead_tx = Arc::new(dead_tx);
-        let driver_dead = Arc::clone(&dead_tx);
+        let (dead_tx, dead_rx) = watch::channel(false);
+        let (stream_dead_tx, mut stream_dead_rx) = watch::channel(false);
+        let conn_stream_dead_tx = stream_dead_tx.clone();
         let conn_driver = AbortOnDrop(tokio::spawn(async move {
-            let _ = connection.await;
-            let _ = driver_dead.send(true);
+            let _notify = OnDrop::new(move || {
+                let _ = conn_stream_dead_tx.send_replace(true);
+            });
+            tokio::select! {
+                _ = connection => {}
+                _ = wait_true(&mut stream_dead_rx) => {}
+            }
+            let _ = dead_tx.send(true);
         }));
 
         let req = http::Request::builder()
@@ -459,9 +512,15 @@ mod tests {
         let writer = AbortOnDrop(tokio::spawn(writer_loop(
             send_stream,
             out_rx,
-            Arc::clone(&dead_tx),
+            stream_dead_tx.clone(),
+            stream_dead_tx.subscribe(),
         )));
-        let reader = AbortOnDrop(tokio::spawn(reader_loop(recv_stream, in_tx, dead_tx)));
+        let reader = AbortOnDrop(tokio::spawn(reader_loop(
+            recv_stream,
+            in_tx,
+            stream_dead_tx.clone(),
+            stream_dead_tx.subscribe(),
+        )));
         let io = H2Io {
             out: out_tx,
             in_rx: Arc::new(Mutex::new(in_rx)),

@@ -72,6 +72,25 @@ pub struct RegistrationClient {
     http: reqwest::Client,
 }
 
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn base_http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+}
+
+/// 仅在请求发出前的建连错误（DNS 解析、TCP 建连、TLS 握手或建连超时）时回退 DoH，
+/// 避免 HTTP 429/5xx 或响应读取错误触发重复注册。
+pub(crate) fn should_fallback_to_doh(err: &Error) -> bool {
+    matches!(err, Error::Http(e) if e.is_connect())
+}
+
 impl RegistrationClient {
     /// Build a client over the given reqwest client.
     pub fn new(http: reqwest::Client) -> Self {
@@ -113,29 +132,42 @@ impl RegistrationClient {
     }
 
     /// Register, trying a direct connection first and falling back to the DoH
-    /// bypass if the direct attempt fails (e.g. poisoned DNS).
+    /// bypass only if Step 1 (`POST /reg`) failed before connecting (e.g.
+    /// poisoned DNS / connect error). HTTP API errors such as 429, post-send
+    /// body/response errors, or Step 2 failures after `create_account`
+    /// succeeded are returned immediately without retrying `POST /reg` via DoH.
     pub async fn register_auto(opts: &RegisterOptions) -> Result<WarpConfig> {
         let direct = Self::with_default_client()?;
-        match direct.register(opts).await {
-            Ok(cfg) => Ok(cfg),
-            Err(direct_err) => {
+        let account = match direct.create_account(opts).await {
+            Ok(account) => account,
+            Err(direct_err) if should_fallback_to_doh(&direct_err) => {
                 let bypass = Self::with_doh_bypass().await.map_err(|bypass_err| {
                     Error::Response(format!(
                         "direct register failed ({direct_err}); DoH bypass unavailable ({bypass_err})"
                     ))
                 })?;
-                bypass.register(opts).await.map_err(|bypass_err| {
+                return bypass.register(opts).await.map_err(|bypass_err| {
                     Error::Response(format!(
                         "register failed (direct: {direct_err}; doh-bypass: {bypass_err})"
                     ))
-                })
+                });
             }
-        }
+            Err(direct_err) => return Err(direct_err),
+        };
+        direct.complete_registration(account, opts).await
     }
 
     /// Run the full register + enroll flow and return a ready [`WarpConfig`].
     pub async fn register(&self, opts: &RegisterOptions) -> Result<WarpConfig> {
         let account = self.create_account(opts).await?;
+        self.complete_registration(account, opts).await
+    }
+
+    async fn complete_registration(
+        &self,
+        account: AccountData,
+        opts: &RegisterOptions,
+    ) -> Result<WarpConfig> {
         let token = account
             .token
             .clone()
@@ -246,7 +278,10 @@ impl RegistrationClient {
 fn registration_builder() -> reqwest::ClientBuilder {
     reqwest::ClientBuilder::new()
         .use_preconfigured_tls(registration_tls())
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
         .http2_initial_stream_window_size(4 << 20)
         .http2_initial_connection_window_size(1 << 30)
         .http2_max_frame_size(1 << 20)
@@ -467,5 +502,64 @@ mod tests {
             rate_limit_delay(8, None, "1015"),
             Duration::from_secs(10 * 60)
         );
+    }
+
+    #[tokio::test]
+    async fn doh_fallback_only_on_pre_send_connect_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(!should_fallback_to_doh(&Error::Api {
+            status: 429,
+            body: "Too Many Requests".into(),
+        }));
+        assert!(!should_fallback_to_doh(&Error::Api {
+            status: 500,
+            body: "Internal Server Error".into(),
+        }));
+        assert!(!should_fallback_to_doh(&Error::Response("bad".into())));
+        assert!(!should_fallback_to_doh(&Error::Config("bad".into())));
+
+        // 1. 建连前 TCP 拒绝 -> 应回退 DoH。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = base_http_builder().build().unwrap();
+        let reqwest_err = client
+            .get(format!("http://{closed_addr}/reg"))
+            .send()
+            .await
+            .unwrap_err();
+        let err = Error::Http(reqwest_err);
+        assert!(
+            should_fallback_to_doh(&err),
+            "建连前错误应触发 DoH 回退: {err}"
+        );
+
+        // 2. 请求已发出但响应体截断 -> 不应回退 DoH。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        let resp = client
+            .get(format!("http://{trunc_addr}/reg"))
+            .send()
+            .await
+            .expect("响应头应在截断前到达");
+        let body_err = resp.text().await.expect_err("截断响应体应失败");
+        let err = Error::Http(body_err);
+        assert!(
+            !should_fallback_to_doh(&err),
+            "响应体读取错误不应触发 DoH 回退: {err}"
+        );
+        srv.await.unwrap();
     }
 }

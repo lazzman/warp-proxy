@@ -67,6 +67,8 @@ pub const CONTEXT_ID_FULL_PACKET: u64 = 0;
 /// QUIC datagram 接收/发送缓冲大小，避免多流并发时在底层 UDP 队列丢包。
 const QUIC_DGRAM_RECV_BUF: usize = 4 * 1024 * 1024;
 const QUIC_DGRAM_SEND_BUF: usize = 2 * 1024 * 1024;
+/// 单次隧道握手的默认总超时（拨号 + TLS + HTTP + CONNECT-IP）。
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 释放时主动中止后台 Tokio 任务，避免 Drop JoinHandle 仅 detach 导致任务与通道泄漏。
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
@@ -77,16 +79,32 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// 释放时显式关闭底层 QUIC 连接与端点，确保 UDP 套接字和接收等待者立刻解除阻塞。
-struct CloseQuicOnDrop {
-    quic: quinn::Connection,
-    endpoint: quinn::Endpoint,
+/// 释放时执行一次清理回调。
+pub(crate) struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+impl OnDrop {
+    pub(crate) fn new(f: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
 }
 
-impl Drop for CloseQuicOnDrop {
+impl Drop for OnDrop {
     fn drop(&mut self) {
-        self.quic.close(0u32.into(), b"tunnel closed");
-        self.endpoint.close(0u32.into(), b"tunnel closed");
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// 等待 watch 通道变为 true（或发送端关闭）。
+pub(crate) async fn wait_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -115,37 +133,9 @@ pub fn quic_endpoint(cfg: &WarpConfig) -> Result<SocketAddr> {
     )))
 }
 
-/// Dial the MASQUE endpoint over QUIC (HTTP/3), presenting the device's mTLS
-/// identity and pinning the endpoint's public key.
-///
-/// A completed handshake is itself meaningful: the server enforces client-cert
-/// auth during the TLS handshake, so success means the enrolled key was
-/// accepted **and** the endpoint matched its pinned key. This is the Phase 0b
-/// milestone that de-risks the auth model; the HTTP/3 Extended CONNECT
-/// (`cf-connect-ip`) and datagram layers build on the returned connection.
-pub async fn dial_quic(
-    cfg: &WarpConfig,
-    kp: &DeviceKeypair,
-) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    let addr = quic_endpoint(cfg)?;
-
-    let crypto = tunnel_client_config(cfg, kp, &[b"h3"])?;
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
-        .map_err(|e| Error::Tunnel(format!("quic tls config: {e}")))?;
-    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(Duration::from_secs(30))
-            .map_err(|e| Error::Tunnel(format!("idle timeout: {e}")))?,
-    ));
-    transport.datagram_receive_buffer_size(Some(QUIC_DGRAM_RECV_BUF));
-    transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF);
-    client_cfg.transport_config(Arc::new(transport));
-
-    // Bind a UDP socket in the endpoint's address family.
-    let bind: SocketAddr = if addr.is_ipv6() {
+/// 创建可复用的本地 QUIC Endpoint，使用 Cloudflare 要求的 20 字节 CID 生成器。
+pub(crate) fn create_quic_endpoint(ipv6: bool) -> Result<quinn::Endpoint> {
+    let bind: SocketAddr = if ipv6 {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -161,17 +151,179 @@ pub async fn dial_quic(
         ))
     });
 
-    let mut endpoint = quinn::Endpoint::new(ep_cfg, None, socket, Arc::new(quinn::TokioRuntime))
-        .map_err(|e| Error::Tunnel(format!("quic endpoint: {e}")))?;
+    quinn::Endpoint::new(ep_cfg, None, socket, Arc::new(quinn::TokioRuntime))
+        .map_err(|e| Error::Tunnel(format!("quic endpoint: {e}")))
+}
+
+fn build_quic_client_config(cfg: &WarpConfig, kp: &DeviceKeypair) -> Result<quinn::ClientConfig> {
+    let crypto = tunnel_client_config(cfg, kp, &[b"h3"])?;
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
+        .map_err(|e| Error::Tunnel(format!("quic tls config: {e}")))?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(30))
+            .map_err(|e| Error::Tunnel(format!("idle timeout: {e}")))?,
+    ));
+    transport.datagram_receive_buffer_size(Some(QUIC_DGRAM_RECV_BUF));
+    transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF);
+    client_cfg.transport_config(Arc::new(transport));
+    Ok(client_cfg)
+}
+
+/// Dial the MASQUE endpoint over QUIC (HTTP/3), presenting the device's mTLS
+/// identity and pinning the endpoint's public key.
+///
+/// A completed handshake is itself meaningful: the server enforces client-cert
+/// auth during the TLS handshake, so success means the enrolled key was
+/// accepted **and** the endpoint matched its pinned key. This is the Phase 0b
+/// milestone that de-risks the auth model; the HTTP/3 Extended CONNECT
+/// (`cf-connect-ip`) and datagram layers build on the returned connection.
+pub async fn dial_quic(
+    cfg: &WarpConfig,
+    kp: &DeviceKeypair,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let addr = quic_endpoint(cfg)?;
+    let client_cfg = build_quic_client_config(cfg, kp)?;
+    let mut endpoint = create_quic_endpoint(addr.is_ipv6())?;
     endpoint.set_default_client_config(client_cfg);
 
-    let conn = endpoint
+    let conn = match endpoint
         .connect(addr, CONNECT_SNI)
-        .map_err(|e| Error::Tunnel(format!("connect: {e}")))?
-        .await
-        .map_err(|e| Error::Tunnel(format!("handshake: {e}")))?;
+        .map_err(|e| Error::Tunnel(format!("connect: {e}")))
+    {
+        Ok(connecting) => match connecting.await {
+            Ok(conn) => conn,
+            Err(e) => {
+                endpoint.close(0u32.into(), b"handshake failed");
+                return Err(Error::Tunnel(format!("handshake: {e}")));
+            }
+        },
+        Err(e) => {
+            endpoint.close(0u32.into(), b"connect failed");
+            return Err(e);
+        }
+    };
 
     Ok((endpoint, conn))
+}
+
+/// 在可选的可复用 QUIC Endpoint 上建立 HTTP/3 MASQUE 隧道。
+/// 传入 `Some(ep)` 时通过 `connect_with` 复用本地 UDP 端口，避免重连频繁换端口；
+/// 传入 `None` 时创建独占 Endpoint，并在释放或握手失败时立刻关闭。
+pub(crate) async fn connect_h3_on(
+    endpoint: Option<&quinn::Endpoint>,
+    cfg: &WarpConfig,
+    kp: &DeviceKeypair,
+) -> Result<Tunnel> {
+    let addr = quic_endpoint(cfg)?;
+    let client_cfg = build_quic_client_config(cfg, kp)?;
+    let assigned_v4 = parse_assigned_v4(&cfg.ipv4)?;
+    let assigned_v6 = parse_assigned_v6(&cfg.ipv6);
+
+    tokio::time::timeout(CONNECT_TIMEOUT, async move {
+        let mut owned_ep: Option<(quinn::Endpoint, OnDrop)> = None;
+        let ep_ref: &quinn::Endpoint = match endpoint {
+            Some(ep) => ep,
+            None => {
+                let ep = create_quic_endpoint(addr.is_ipv6())?;
+                let ep_close = ep.clone();
+                let ep_guard = OnDrop::new(move || {
+                    ep_close.close(0u32.into(), b"tunnel closed");
+                });
+                owned_ep = Some((ep, ep_guard));
+                &owned_ep.as_ref().unwrap().0
+            }
+        };
+
+        let quic = ep_ref
+            .connect_with(client_cfg, addr, CONNECT_SNI)
+            .map_err(|e| Error::Tunnel(format!("connect: {e}")))?
+            .await
+            .map_err(|e| Error::Tunnel(format!("handshake: {e}")))?;
+
+        let quic_close = quic.clone();
+        let quic_guard = OnDrop::new(move || {
+            quic_close.close(0u32.into(), b"tunnel closed");
+        });
+
+        // Clone the connection handle for raw QUIC datagrams; h3-quinn's own
+        // datagram support is a disabled feature, so it won't consume them.
+        let dgram_conn = quic.clone();
+        let h3_conn = h3_quinn::Connection::new(quic);
+
+        let (mut driver, mut send_request) = h3::client::builder()
+            .enable_datagram(true)
+            .enable_extended_connect(true)
+            .build::<_, _, bytes::Bytes>(h3_conn)
+            .await
+            .map_err(|e| Error::Tunnel(format!("h3 connect: {e}")))?;
+
+        let driver_guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        }));
+
+        // Signal death when the QUIC connection closes.
+        let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
+        let watch_conn = dgram_conn.clone();
+        let watch_guard = AbortOnDrop(tokio::spawn(async move {
+            watch_conn.closed().await;
+            let _ = dead_tx.send(true);
+        }));
+
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(CONNECT_URI)
+            .header("capsule-protocol", "?1")
+            .header("user-agent", "")
+            .extension(h3::ext::Protocol::CF_CONNECT_IP)
+            .body(())
+            .map_err(|e| Error::Tunnel(format!("build request: {e}")))?;
+
+        let mut stream = send_request
+            .send_request(req)
+            .await
+            .map_err(|e| Error::Tunnel(format!("send extended CONNECT: {e}")))?;
+
+        // Keep the send side open: the request stream carries the IP datagrams.
+        let resp = stream
+            .recv_response()
+            .await
+            .map_err(|e| Error::Tunnel(format!("recv response: {e}")))?;
+        let status = resp.status();
+
+        // HTTP/3 datagrams are keyed by the quarter stream id (RFC 9297 §2.4).
+        let quarter_stream_id = stream.id().into_inner() / 4;
+
+        let mut keep: Vec<Box<dyn std::any::Any + Send>> = vec![
+            Box::new(driver_guard),
+            Box::new(watch_guard),
+            Box::new(stream),
+            // h3 closes the connection once the last SendRequest is dropped.
+            Box::new(send_request),
+            Box::new(quic_guard),
+        ];
+        if let Some((ep, ep_guard)) = owned_ep {
+            keep.push(Box::new(ep_guard));
+            keep.push(Box::new(ep));
+        }
+
+        Ok(Tunnel::from_parts(
+            TunnelIo::H3(H3Io {
+                quic: dgram_conn,
+                quarter_stream_id,
+            }),
+            status,
+            assigned_v4,
+            assigned_v6,
+            dead_rx,
+            keep,
+        ))
+    })
+    .await
+    .map_err(|_| Error::Tunnel("h3 connect timeout".into()))?
 }
 
 /// An established MASQUE CONNECT-IP tunnel.
@@ -221,6 +373,17 @@ impl Tunnel {
         transport: Transport,
         upstream: Option<&crate::upstream::UpstreamProxy>,
     ) -> Result<Tunnel> {
+        Self::connect_via_with_endpoint(cfg, kp, transport, upstream, None).await
+    }
+
+    /// 建立隧道；HTTP/3 可复用已有 QUIC Endpoint，HTTP/2 可经上游 SOCKS5 拨号。
+    pub(crate) async fn connect_via_with_endpoint(
+        cfg: &WarpConfig,
+        kp: &DeviceKeypair,
+        transport: Transport,
+        upstream: Option<&crate::upstream::UpstreamProxy>,
+        quic_ep: Option<&quinn::Endpoint>,
+    ) -> Result<Tunnel> {
         match transport {
             Transport::Http3 => {
                 if upstream.is_some() {
@@ -228,7 +391,7 @@ impl Tunnel {
                         "上游 SOCKS5 不能承载 HTTP/3，请改用 HTTP/2".into(),
                     ));
                 }
-                Self::connect_h3(cfg, kp).await
+                connect_h3_on(quic_ep, cfg, kp).await
             }
             Transport::Http2 => crate::h2tunnel::connect_h2(cfg, kp, upstream).await,
         }
@@ -258,86 +421,6 @@ impl Tunnel {
     /// and `await` a change to supervise the tunnel.
     pub fn dead_signal(&self) -> tokio::sync::watch::Receiver<bool> {
         self.dead.clone()
-    }
-
-    /// HTTP/3 handshake: QUIC dial (mTLS + pinning) → datagrams → Extended
-    /// CONNECT `:protocol=cf-connect-ip`. On HTTP 200 the tunnel is ready.
-    async fn connect_h3(cfg: &WarpConfig, kp: &DeviceKeypair) -> Result<Tunnel> {
-        let (endpoint, quic) = dial_quic(cfg, kp).await?;
-
-        // Clone the connection handle for raw QUIC datagrams; h3-quinn's own
-        // datagram support is a disabled feature, so it won't consume them.
-        let dgram_conn = quic.clone();
-        let quic_guard = CloseQuicOnDrop {
-            quic: dgram_conn.clone(),
-            endpoint,
-        };
-        let h3_conn = h3_quinn::Connection::new(quic);
-
-        let (mut driver, mut send_request) = h3::client::builder()
-            .enable_datagram(true)
-            .enable_extended_connect(true)
-            .build::<_, _, bytes::Bytes>(h3_conn)
-            .await
-            .map_err(|e| Error::Tunnel(format!("h3 connect: {e}")))?;
-
-        let driver_guard = AbortOnDrop(tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        }));
-
-        // Signal death when the QUIC connection closes.
-        let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
-        let watch_conn = dgram_conn.clone();
-        let watch_guard = AbortOnDrop(tokio::spawn(async move {
-            watch_conn.closed().await;
-            let _ = dead_tx.send(true);
-        }));
-
-        let req = http::Request::builder()
-            .method(http::Method::CONNECT)
-            .uri(CONNECT_URI)
-            .header("capsule-protocol", "?1")
-            .header("user-agent", "")
-            .extension(h3::ext::Protocol::CF_CONNECT_IP)
-            .body(())
-            .map_err(|e| Error::Tunnel(format!("build request: {e}")))?;
-
-        let mut stream = send_request
-            .send_request(req)
-            .await
-            .map_err(|e| Error::Tunnel(format!("send extended CONNECT: {e}")))?;
-
-        // Keep the send side open: the request stream carries the IP datagrams.
-        let resp = stream
-            .recv_response()
-            .await
-            .map_err(|e| Error::Tunnel(format!("recv response: {e}")))?;
-        let status = resp.status();
-
-        // HTTP/3 datagrams are keyed by the quarter stream id (RFC 9297 §2.4).
-        let quarter_stream_id = stream.id().into_inner() / 4;
-
-        let assigned_v4 = parse_assigned_v4(&cfg.ipv4)?;
-        let assigned_v6 = parse_assigned_v6(&cfg.ipv6);
-
-        Ok(Tunnel::from_parts(
-            TunnelIo::H3(H3Io {
-                quic: dgram_conn,
-                quarter_stream_id,
-            }),
-            status,
-            assigned_v4,
-            assigned_v6,
-            dead_rx,
-            vec![
-                Box::new(driver_guard),
-                Box::new(watch_guard),
-                Box::new(stream),
-                // h3 closes the connection once the last SendRequest is dropped.
-                Box::new(send_request),
-                Box::new(quic_guard),
-            ],
-        ))
     }
 
     /// The HTTP status the endpoint returned to the Extended CONNECT (200 = up).
